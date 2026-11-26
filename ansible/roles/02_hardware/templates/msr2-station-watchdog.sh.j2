@@ -1,0 +1,26 @@
+#!/bin/sh
+# Rendered by role 02_hardware. Run every minute by msr2-station-watchdog.timer.
+#
+# The Pi's brcmfmac AP firmware never notices when a client vanishes without
+# deauthenticating (e.g. the MSR-2 is power-cycled): the stale association
+# stays in the station table with frozen counters, and the firmware then
+# ignores the MSR-2's attempts to rejoin, so it gives up and starts its own
+# fallback hotspot. hostapd's ap_max_inactivity can't catch this because the
+# firmware reports a bogus inactive time. Evict the station when it's listed
+# as associated but doesn't answer; the MSR-2 rejoins within seconds.
+
+IFACE="{{ hotspot.interface }}"
+MAC="{{ msr2.mac | lower }}"
+IP="{{ msr2.static_ip }}"
+MIN_CONNECTED_S=60   # leave fresh associations alone while DHCP completes
+
+connected_s=$(iw dev "$IFACE" station get "$MAC" 2>/dev/null \
+    | awk '/connected time:/ { print $3 }')
+[ -n "$connected_s" ] || exit 0                  # not associated: nothing to evict
+[ "$connected_s" -ge "$MIN_CONNECTED_S" ] || exit 0
+
+ping -c 5 -W 2 "$IP" >/dev/null 2>&1 && exit 0   # any reply means healthy
+
+# <4> = warning; the unit's LogLevelMax keeps the healthy runs out of the journal.
+echo "<4>MSR-2 $MAC associated for ${connected_s}s but $IP unreachable, evicting stale station"
+iw dev "$IFACE" station del "$MAC"

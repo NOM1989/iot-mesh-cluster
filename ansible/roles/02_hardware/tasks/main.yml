@@ -120,6 +120,58 @@
       ExecStartPost=/sbin/iw dev {{ hotspot.interface }} set power_save off
   notify: reload systemd + restart hostapd
 
+# brcmfmac keeps a power-cycled MSR-2 as a stale station and won't let it
+# rejoin; see the script header for details.
+- name: Install MSR-2 stale-station watchdog script
+  ansible.builtin.template:
+    src: msr2-station-watchdog.sh.j2
+    dest: /usr/local/sbin/msr2-station-watchdog
+    mode: "0755"
+
+- name: Install MSR-2 stale-station watchdog units
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.name }}"
+    mode: "0644"
+    content: "{{ item.content }}"
+  loop:
+    - name: msr2-station-watchdog.service
+      content: |
+        [Unit]
+        Description=Evict a stale MSR-2 association from the hotspot
+        After=hostapd.service
+
+        [Service]
+        Type=oneshot
+        ExecStart=/usr/local/sbin/msr2-station-watchdog
+        # Only evictions (logged at warning) reach the journal, not every run.
+        LogLevelMax=notice
+    - name: msr2-station-watchdog.timer
+      content: |
+        [Unit]
+        Description=Check the MSR-2 hotspot association every minute
+
+        [Timer]
+        OnBootSec=2min
+        OnUnitActiveSec=1min
+        AccuracySec=5s
+
+        [Install]
+        WantedBy=timers.target
+  loop_control:
+    label: "{{ item.name }}"
+  register: watchdog_units
+
+- name: Reload systemd after watchdog unit changes
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: watchdog_units.changed
+
+- name: Enable MSR-2 stale-station watchdog timer
+  ansible.builtin.systemd:
+    name: msr2-station-watchdog.timer
+    enabled: true
+    state: started
+
 # ── Isolation: MSR-2 must not reach the internet ─────────────────────
 - name: Disable IPv4 forwarding
   ansible.posix.sysctl:

@@ -139,6 +139,12 @@ async def main() -> None:
 
     matrix_subject = f"command.{cfg.host_label}.sensehat.>"
 
+    async def announce_matrix_ready() -> None:
+        # Matrix commands sent before we subscribed were dropped by NATS;
+        # this tells logic services to re-send their current state.
+        await pub.publish("sensors", "online", True)
+        log.info("Matrix ready; announced sensors.%s.%s.online", cfg.host_label, DEVICE)
+
     async def sensor_loop() -> None:
         while not stop.is_set():
             t0 = loop.time()
@@ -153,7 +159,10 @@ async def main() -> None:
     try:
         await asyncio.gather(
             sensor_loop(),
-            run_matrix_subscriber(sense, pub._nc, matrix_subject, loop, stop),
+            run_matrix_subscriber(
+                sense, pub._nc, matrix_subject, loop, stop,
+                on_ready=announce_matrix_ready,
+            ),
             _poll_network(pub, cfg.host_label, peer_ips, stop),
         )
     finally:

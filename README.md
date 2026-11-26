@@ -121,6 +121,7 @@ journalctl -u sensehat -f
 - **Rotate a service key**: regenerate one entry, replace in `vars.yml` (public) and `vault.yml` (seed), re-run Ansible.
 - **Add a sensor metric**: extend `src/bare_metal/sensors/<file>.py`; re-run with `--tags code`.
 - **Add a new MSR-2 entity to the sensor tree**: add it to `msr2_entity_map.sensors` in `vars.yml`; re-run.
+- **MSR-2 stuck on its "Apollo MSR2 Hotspot" after a power-cycle**: the Pi's Wi-Fi firmware keeps the old association and won't let it rejoin. `msr2-station-watchdog.timer` evicts the stale station within about a minute; evictions are logged in `journalctl -u msr2-station-watchdog`.
 - **Engineering-mode gate energies**: flip `radar_engineering_mode` from any NATS client; the mmwave publisher will pick up the state change and start streaming `sensors.<host>.msr2.gates.*`.
 
 ### Partial runs
@@ -138,7 +139,7 @@ The playbook supports two tags to avoid running all four roles on every change:
 
 ### Trigger a call with
 ```bash
-onats --server=nats://pi-viscous.rya-banana.ts.net:4222 --nkey=~/tmp/viscous-logic.nk \
+nats --server=nats://pi-viscous.rya-banana.ts.net:4222 --nkey=~/tmp/viscous-logic.nk \
   pub "command.pi-viscous.intercom.call" '{"action":"call_out","to":"pi-wave"}'
 
 nats --server=nats://pi-wave.rya-banana.ts.net:4222 --nkey=~/tmp/wave-logic.nk \

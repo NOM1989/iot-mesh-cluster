@@ -17,6 +17,9 @@ Message format (UTF-8 JSON):
 set_overlay and clear_overlay do NOT cancel the running base effect — they
 composite status indicators on top of it each frame.
 
+Repeating the effect that is already running (same params) is a no-op, so
+senders can safely re-assert state without restarting the animation.
+
 A bare string body ("pulse") is accepted as shorthand for {"effect": "pulse"}.
 """
 
@@ -28,6 +31,7 @@ import json
 import logging
 import math
 import threading
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -72,6 +76,7 @@ class MatrixController:
         self._sense = sense
         self._loop = loop
         self._task: asyncio.Task | None = None
+        self._current: tuple[str, dict[str, Any]] | None = None
         self._hw_lock = threading.Lock()
         self._overlay: list[OverlayCell] = []
 
@@ -116,10 +121,14 @@ class MatrixController:
             log.debug("Overlay cleared")
             return
 
-        if self._task and not self._task.done():
-            self._task.cancel()
+        task = self._task
+        if task is not None and not task.done():
+            if self._current == (effect, params):
+                log.debug("Matrix effect %r already running — ignoring repeat", effect)
+                return
+            task.cancel()
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
                 pass
 
@@ -143,6 +152,7 @@ class MatrixController:
             except Exception:
                 log.exception("Matrix effect %r raised an exception", effect)
 
+        self._current = (effect, params)
         self._task = asyncio.ensure_future(_guarded())
 
     async def cancel(self) -> None:
@@ -280,7 +290,13 @@ async def run_matrix_subscriber(
     subject: str,
     loop: asyncio.AbstractEventLoop,
     stop: asyncio.Event,
+    on_ready: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
+    """Drive the matrix from `subject` until `stop` is set.
+
+    `on_ready` is awaited once the subscription is in place, so it can tell
+    senders it's safe to (re)send state.
+    """
     controller = MatrixController(sense, loop)
     log.info("Matrix subscriber listening on %s", subject)
 
@@ -293,6 +309,8 @@ async def run_matrix_subscriber(
         await controller.run(effect, params)
 
     sub = await nc.subscribe(subject, cb=handle)
+    if on_ready is not None:
+        await on_ready()
     try:
         await stop.wait()
     finally:
