@@ -11,11 +11,18 @@ Message format (UTF-8 JSON):
     {"effect": "flash",       "color": [255, 255, 0], "count": 3, "speed": 1.0}
     {"effect": "rainbow",     "speed": 1.0}
     {"effect": "off"}
+    {"effect": "pulse",       "color": [0, 0, 255], "temporary": true}
+    {"effect": "restore"}
     {"effect": "set_overlay", "cells": [{"row": 7, "col": 0, "color": [R,G,B], "pulse": false}, ...]}
     {"effect": "clear_overlay"}
 
 set_overlay and clear_overlay do NOT cancel the running base effect — they
 composite status indicators on top of it each frame.
+
+An effect sent with "temporary": true (e.g. the voice assistant's listening
+pulse) takes over the matrix without replacing the base effect. Until
+"restore" arrives, other commands only update the base; "restore" then ends
+the temporary effect and resumes the latest base.
 
 Repeating the effect that is already running (same params) is a no-op, so
 senders can safely re-assert state without restarting the animation.
@@ -77,6 +84,9 @@ class MatrixController:
         self._loop = loop
         self._task: asyncio.Task | None = None
         self._current: tuple[str, dict[str, Any]] | None = None
+        # Latest non-temporary effect, resumed by "restore".
+        self._base: tuple[str, dict[str, Any]] = ("off", {})
+        self._temporary = False
         self._hw_lock = threading.Lock()
         self._overlay: list[OverlayCell] = []
 
@@ -121,6 +131,35 @@ class MatrixController:
             log.debug("Overlay cleared")
             return
 
+        if effect == "restore":
+            if not self._temporary:
+                log.debug("No temporary effect running — ignoring restore")
+                return
+            self._temporary = False
+            effect, params = self._base
+        elif self._handler(effect) is None:
+            log.warning("unknown matrix effect %r — ignoring", effect)
+            return
+        elif params.pop("temporary", False):
+            self._temporary = True
+        else:
+            self._base = (effect, params)
+            if self._temporary:
+                log.debug("Temporary effect running — keeping %r for restore", effect)
+                return
+
+        await self._start(effect, params)
+
+    def _handler(self, effect: str) -> Callable[[dict], Awaitable[None]] | None:
+        return {
+            "off":     self._effect_off,
+            "solid":   self._effect_solid,
+            "pulse":   self._effect_pulse,
+            "flash":   self._effect_flash,
+            "rainbow": self._effect_rainbow,
+        }.get(effect)
+
+    async def _start(self, effect: str, params: dict[str, Any]) -> None:
         task = self._task
         if task is not None and not task.done():
             if self._current == (effect, params):
@@ -132,16 +171,8 @@ class MatrixController:
             except asyncio.CancelledError:
                 pass
 
-        handler = {
-            "off":     self._effect_off,
-            "solid":   self._effect_solid,
-            "pulse":   self._effect_pulse,
-            "flash":   self._effect_flash,
-            "rainbow": self._effect_rainbow,
-        }.get(effect)
-
+        handler = self._handler(effect)
         if handler is None:
-            log.warning("unknown matrix effect %r — ignoring", effect)
             return
 
         async def _guarded() -> None:

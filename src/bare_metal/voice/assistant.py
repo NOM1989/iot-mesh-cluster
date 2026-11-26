@@ -6,9 +6,13 @@ Audio pipeline:
 State machine:
   LISTENING  — openWakeWord watches the mic stream chunk-by-chunk
   TRIGGER    — wake word detected; chime + blue LED pulse triggered
-  RECORDING  — WebRTC VAD accumulates audio until silence
+  RECORDING  — WebRTC VAD accumulates audio until silence or the length cap
   PROCESSING — Vosk transcribes the buffered audio (chunks are discarded)
   SUSPENDED  — intercom call active; PyAudio stream is closed
+
+The blue pulse is sent as a temporary matrix effect and ended with
+"restore", so whatever the matrix showed before (e.g. the presence
+rainbow) comes back afterwards.
 
 Transcript output subject: sensors.{host}.voice.transcript
   Payload: {"ts": "<iso>", "host": "<label>", "text": "<utterance>"}
@@ -20,6 +24,8 @@ Config (from /etc/iot-mesh/config.json, section "voice"):
   wake_model      openWakeWord model name   (default: hey_jarvis)
   vad_threshold   speech probability cutoff (default: 0.5)
   vad_silence_ms  silence → end recording   (default: 800)
+  vad_max_record_ms  recording length cap   (default: 8000) — background
+                  conversation can keep the VAD from ever seeing silence
   chunk_ms        audio chunk size in ms    (default: 80)
 """
 
@@ -84,6 +90,7 @@ class VoiceAssistant:
         device_index: int,
         chunk_frames: int,
         vad_silence_ms: int,
+        vad_max_record_ms: int,
         wake: WakeWordDetector,
         vad: WebRTCVAD,
         stt: VoskSTT,
@@ -96,6 +103,12 @@ class VoiceAssistant:
         # Minimum chunks to record before silence can end the utterance.
         # Prevents an immediate-silence cycle if the user pauses after the wake word.
         self._min_record_chunks = max(self._silence_chunks, 10)  # at least 800 ms
+        # Hard cap: STT runs at ~1.5× real time on a Pi 4, so an unbounded
+        # recording keeps the assistant (and its LED) busy for minutes.
+        self._max_record_chunks = max(
+            self._min_record_chunks,
+            vad_max_record_ms * _SAMPLE_RATE // (chunk_frames * 1000),
+        )
         self._wake = wake
         self._vad = vad
         self._stt = stt
@@ -109,15 +122,15 @@ class VoiceAssistant:
         await self._nc.publish(
             f"command.{self._host}.sensehat.matrix",
             json.dumps(
-                {"effect": "pulse", "color": [0, 0, 255], "speed": 0.5},
+                {"effect": "pulse", "color": [0, 0, 255], "speed": 0.5, "temporary": True},
                 separators=(",", ":"),
             ).encode(),
         )
 
-    async def _led_off(self) -> None:
+    async def _led_restore(self) -> None:
         await self._nc.publish(
             f"command.{self._host}.sensehat.matrix",
-            json.dumps({"effect": "off"}, separators=(",", ":")).encode(),
+            json.dumps({"effect": "restore"}, separators=(",", ":")).encode(),
         )
 
     # ── Sound ─────────────────────────────────────────────────────────
@@ -173,8 +186,14 @@ class VoiceAssistant:
         if action in ("call_out", "call_request", "call_accept", "call_accepted"):
             if self._state != State.SUSPENDED:
                 log.info("Intercom active — suspending voice assistant")
+                # Mid-utterance: the recording is abandoned (the pipeline
+                # drops it), so end the listening pulse now. PROCESSING
+                # restores the LED itself once STT finishes.
+                interrupted = self._state in (State.TRIGGER, State.RECORDING)
                 self._close_stream()
                 self._state = State.SUSPENDED
+                if interrupted:
+                    await self._led_restore()
         elif action in ("call_terminate", "call_terminated", "call_declined", "call_decline"):
             if self._state == State.SUSPENDED:
                 log.info("Intercom idle — resuming voice assistant")
@@ -200,6 +219,8 @@ class VoiceAssistant:
         stop: asyncio.Event,
         audio_device: str,
     ) -> None:
+        # Clear a listening pulse left behind if a previous run died mid-utterance.
+        await self._led_restore()
         self._open_stream()
         try:
             await self._pipeline_loop(loop, stop, audio_device)
@@ -220,6 +241,7 @@ class VoiceAssistant:
 
         while not stop.is_set():
             if self._state == State.SUSPENDED:
+                audio_buffer = []  # drop any utterance the intercom interrupted
                 await asyncio.sleep(0.1)
                 continue
 
@@ -252,8 +274,16 @@ class VoiceAssistant:
                 else:
                     consecutive_silence += 1
 
-                if consecutive_silence >= self._silence_chunks and len(audio_buffer) >= self._min_record_chunks:
-                    log.info("Silence detected — transcribing %d chunks", len(audio_buffer))
+                silence_end = (
+                    consecutive_silence >= self._silence_chunks
+                    and len(audio_buffer) >= self._min_record_chunks
+                )
+                if silence_end or len(audio_buffer) >= self._max_record_chunks:
+                    if silence_end:
+                        log.info("Silence detected — transcribing %d chunks", len(audio_buffer))
+                    else:
+                        log.info("Max recording length reached — transcribing %d chunks",
+                                 len(audio_buffer))
                     self._state = State.PROCESSING
                     full_audio = b"".join(audio_buffer)
                     audio_buffer = []
@@ -261,7 +291,7 @@ class VoiceAssistant:
 
                     text = await loop.run_in_executor(None, self._stt.transcribe, full_audio)
 
-                    await self._led_off()
+                    await self._led_restore()
                     if text:
                         await self._publish_transcript(text)
                     # Preserve SUSPENDED state if intercom interrupted during STT
@@ -286,6 +316,7 @@ async def main() -> None:
     wake_model_name: str = voice_cfg.get("wake_model", "hey_jarvis")
     vad_aggressiveness: int = int(voice_cfg.get("vad_aggressiveness", 2))
     vad_silence_ms: int = int(voice_cfg.get("vad_silence_ms", 800))
+    vad_max_record_ms: int = int(voice_cfg.get("vad_max_record_ms", 8000))
     chunk_ms: int = int(voice_cfg.get("chunk_ms", 80))
     chunk_frames: int = _SAMPLE_RATE * chunk_ms // 1000
 
@@ -335,6 +366,7 @@ async def main() -> None:
         device_index=device_index,
         chunk_frames=chunk_frames,
         vad_silence_ms=vad_silence_ms,
+        vad_max_record_ms=vad_max_record_ms,
         wake=wake,
         vad=vad,
         stt=stt,

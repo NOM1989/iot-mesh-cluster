@@ -137,6 +137,7 @@
         wake_model: "hey_jarvis"
         vad_aggressiveness: 2
         vad_silence_ms: 800
+        vad_max_record_ms: 8000
         chunk_ms: 80
   register: runtime_cfg
 
