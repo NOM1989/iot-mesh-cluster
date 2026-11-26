@@ -3,6 +3,11 @@
 Connects to the local MSR-2 over the Pi's hotspot via aioesphomeapi,
 subscribes to entity state updates, and republishes each one onto a
 NATS subject according to the entity map in /etc/iot-mesh/config.json.
+
+ESPHome only reports a state when it changes, and NATS core keeps no last
+value for late subscribers, so `online` and the HEARTBEAT_METRICS are also
+re-published every HEARTBEAT_INTERVAL_S. Logic services that (re)start after
+the initial state dump catch up within one interval.
 """
 
 from __future__ import annotations
@@ -32,6 +37,10 @@ ENG_GATE_PREFIXES: tuple[str, ...] = (
 
 CONFIG_ENTITY_TYPES = {"NumberInfo", "SwitchInfo", "SelectInfo"}
 
+HEARTBEAT_INTERVAL_S = 30.0
+# Sensor metrics that logic services hold state on (logic-presence).
+HEARTBEAT_METRICS = {"presence"}
+
 
 class MmwaveBridge:
     def __init__(
@@ -48,6 +57,29 @@ class MmwaveBridge:
         self._skipped: set[str] = set(entity_map.get("skipped", []))
         self._entities_by_key: dict[int, EntityInfo] = {}
         self._engineering_mode = False
+        self._online = False
+        # metric → (value, unit, source) of the last HEARTBEAT_METRICS reading.
+        self._latest: dict[str, tuple[Any, str | None, str | None]] = {}
+
+    async def _set_online(self, online: bool) -> None:
+        self._online = online
+        if not online:
+            self._latest.clear()  # don't re-assert readings from a lost device
+        await self._pub.publish("sensors", "online", online)
+
+    async def _heartbeat(self, stop: asyncio.Event) -> None:
+        while True:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=HEARTBEAT_INTERVAL_S)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self._pub.publish("sensors", "online", self._online)
+                for metric, (value, unit, source) in list(self._latest.items()):
+                    await self._pub.publish("sensors", metric, value, unit=unit, source=source)
+            except Exception:
+                log.exception("heartbeat publish failed")
 
     def _classify(self, ent: EntityInfo) -> tuple[str, str, str | None, str | None] | None:
         name = ent.object_id
@@ -94,6 +126,8 @@ class MmwaveBridge:
         # "no reading" and drop.
         if isinstance(value, float) and not math.isfinite(value):
             return
+        if tree == "sensors" and metric in HEARTBEAT_METRICS:
+            self._latest[metric] = (value, unit, source)
         try:
             await self._pub.publish(tree, metric, value, unit=unit, source=source)
         except Exception:
@@ -109,7 +143,7 @@ class MmwaveBridge:
         )
         zc = AsyncZeroconf()
 
-        await self._pub.publish("sensors", "online", False)
+        await self._set_online(False)
 
         async def on_connect() -> None:
             log.info("ESPHome connected: %s", self._mmwave_host)
@@ -117,11 +151,11 @@ class MmwaveBridge:
             self._entities_by_key = {e.key: e for e in entities}
             log.info("Discovered %d entities", len(entities))
             client.subscribe_states(self._on_state_sync)
-            await self._pub.publish("sensors", "online", True)
+            await self._set_online(True)
 
         async def on_disconnect(expected: bool) -> None:
             log.warning("ESPHome disconnected (expected=%s)", expected)
-            await self._pub.publish("sensors", "online", False)
+            await self._set_online(False)
 
         reconnect = ReconnectLogic(
             client=client,
@@ -136,7 +170,7 @@ class MmwaveBridge:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop.set)
-        await stop.wait()
+        await self._heartbeat(stop)
 
         await reconnect.stop()
         await zc.async_close()
